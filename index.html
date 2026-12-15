@@ -8,11 +8,12 @@
 *{box-sizing:border-box}
 body{margin:0;font-family:-apple-system,sans-serif;background:#111;color:#fff;height:100dvh;display:flex;flex-direction:column}
 #log{flex:1;overflow:auto;padding:12px}
-.m{margin:8px 0;padding:10px 14px;border-radius:14px;max-width:88%}
+.m{margin:8px 0;padding:10px 14px;border-radius:14px;max-width:88%;cursor:pointer}
 .zh{background:#2a5bd7;margin-right:auto}
 .th{background:#1f8a5b;margin-left:auto}
 .m small{display:block;opacity:.7;font-size:13px}
 .m b{font-size:20px;font-weight:600}
+.m i{display:block;font-size:12px;opacity:.6;font-style:normal;margin-top:4px}
 #bar{padding:10px 12px calc(10px + env(safe-area-inset-bottom));background:#1c1c1e}
 #status{text-align:center;font-size:14px;color:#aaa;min-height:20px;margin-bottom:8px}
 .row{display:flex;gap:8px}
@@ -39,81 +40,177 @@ button.on{outline:3px solid #ffd43b}
 <script>
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 const $ = id => document.getElementById(id);
-const L = {zh:{code:'zh-CN',tr:'zh-CN',name:'中文'}, th:{code:'th-TH',tr:'th-TH',name:'ไทย'}};
-let running=false, side='zh', rec=null, speak=true, autoDetect=false, busy=false, tried=[];
+const L = {
+  zh:{code:'zh-CN',tr:'zh-CN',gt:'zh-CN',name:'中文'},
+  th:{code:'th-TH',tr:'th-TH',gt:'th',name:'ไทย'}
+};
+let running=false, side='zh', rec=null, speak=true, autoDetect=false, tried=[];
+let voices=[];
+const ttsAudio=new Audio();
+const SILENT='data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=';
 
 if(!SR) $('status').textContent='此浏览器不支持语音识别,请用 iPhone Safari 并开启 Siri/听写';
 
 function status(t){$('status').textContent=t}
 function mark(){ $('bz').classList.toggle('on',running&&side==='zh'); $('bt').classList.toggle('on',running&&side==='th'); }
 
+/* ---------- 语音合成:加载声音 + 解锁 ---------- */
+function loadVoices(){ voices=speechSynthesis.getVoices()||[]; }
+if(window.speechSynthesis){
+  loadVoices();
+  speechSynthesis.onvoiceschanged=loadVoices;
+}
+function pickVoice(lang){
+  const p=lang==='th'?'th':'zh';
+  const norm=v=>v.lang.replace('_','-').toLowerCase();
+  return voices.find(v=>norm(v)===L[lang].code.toLowerCase())
+      || voices.find(v=>norm(v).startsWith(p));
+}
+// 必须在用户点击时调用,解锁 iOS/Android 的朗读权限
+function unlockAudio(){
+  try{
+    if(window.speechSynthesis){
+      speechSynthesis.cancel();
+      const u=new SpeechSynthesisUtterance(' '); u.volume=0; speechSynthesis.speak(u);
+    }
+    ttsAudio.src=SILENT; ttsAudio.play().catch(()=>{});
+  }catch(e){}
+}
+
+function sayNative(text,lang){
+  return new Promise((resolve,reject)=>{
+    const v=pickVoice(lang);
+    if(!window.speechSynthesis || (lang==='th' && !v)) return reject('novoice');
+    speechSynthesis.cancel();
+    const u=new SpeechSynthesisUtterance(text);
+    u.lang=L[lang].code; u.rate=.95; if(v) u.voice=v;
+    let done=false;
+    const fin=()=>{ if(!done){done=true;clearTimeout(t);resolve();} };
+    const t=setTimeout(fin, Math.max(4000,text.length*400)); // 防卡死
+    u.onend=fin; u.onerror=()=>{ if(!done){done=true;clearTimeout(t);reject('err');} };
+    speechSynthesis.speak(u);
+    if(speechSynthesis.paused) speechSynthesis.resume();
+  });
+}
+
+function sayOnline(text,lang){
+  return new Promise((resolve,reject)=>{
+    const url='https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl='
+      +L[lang].gt+'&q='+encodeURIComponent(text.slice(0,200));
+    ttsAudio.onended=resolve; ttsAudio.onerror=()=>reject('online');
+    ttsAudio.src=url;
+    ttsAudio.play().catch(()=>reject('online'));
+    setTimeout(resolve,15000);
+  });
+}
+
+async function say(text,lang){
+  if(!speak) return;
+  try{ rec&&rec.abort(); }catch(e){}   // 朗读时先停止听,避免回声
+  try{
+    await sayNative(text,lang);
+  }catch(e){
+    if(lang==='th') status('本机无泰语语音,改用在线朗读…');
+    try{ await sayOnline(text,lang); }
+    catch(e2){
+      status(lang==='th'
+        ? '无法播报泰语:请到 设置→辅助功能→朗读内容→声音→泰语 下载语音'
+        : '朗读失败');
+      await new Promise(r=>setTimeout(r,2500));
+    }
+  }
+}
+
+/* ---------- 语音识别 ---------- */
 function listen(lang){
   if(!SR) return;
   try{rec&&rec.abort()}catch(e){}
   rec=new SR(); rec.lang=L[lang].code; rec.interimResults=true; rec.continuous=false;
-  let final='';
+  let final='', last='';
   rec.onresult=e=>{
     let t=''; for(const r of e.results){t+=r[0].transcript; if(r.isFinal) final=t;}
-    status('听到('+L[lang].name+'):'+t); if(!final) final=t;
-    rec._last=t;
+    last=t; status('听到('+L[lang].name+'):'+t);
   };
-  rec.onerror=e=>{ if(e.error==='not-allowed'||e.error==='service-not-allowed'){running=false;mark();status('请允许麦克风,并在设置中开启 Siri 与听写');} };
+  rec.onerror=e=>{
+    if(e.error==='not-allowed'||e.error==='service-not-allowed'){
+      running=false;mark();$('go').textContent='▶ 开始对话(自动轮流)';
+      status('请允许麦克风,并在设置中开启 Siri 与听写');
+    }
+  };
+  const me=rec;
   rec.onend=()=>{
-    const text=(final||rec._last||'').trim();
-    if(!running) return;
-    if(text) { tried=[]; handle(text,lang); }
+    if(me!==rec || !running || busy) return;   // 已被替换/停止/正在处理
+    const text=(final||last||'').trim();
+    if(text){ tried=[]; handle(text,lang); }
     else if(autoDetect && tried.length<1){ tried.push(lang); const o=lang==='zh'?'th':'zh'; side=o; mark(); listen(o); }
-    else { tried=[]; listen(side); }   // 无声音,继续听
+    else { tried=[]; listen(side); }
   };
   try{rec.start(); status('请说'+L[lang].name+'…'); mark();}catch(e){}
 }
 
+/* ---------- 翻译(带超时) ---------- */
+function fetchJSON(url,ms=8000){
+  const c=new AbortController(); const t=setTimeout(()=>c.abort(),ms);
+  return fetch(url,{signal:c.signal}).then(r=>r.json()).finally(()=>clearTimeout(t));
+}
 async function translate(text,from,to){
-  const pair=L[from].tr+'|'+L[to].tr;
   try{
-    const r=await fetch('https://api.mymemory.translated.net/get?q='+encodeURIComponent(text)+'&langpair='+pair);
-    const j=await r.json();
+    const j=await fetchJSON('https://api.mymemory.translated.net/get?q='+encodeURIComponent(text)
+      +'&langpair='+L[from].tr+'|'+L[to].tr);
     if(j.responseStatus==200 && j.responseData.translatedText) return j.responseData.translatedText;
   }catch(e){}
-  const sl=from==='zh'?'zh-CN':'th', tl=to==='zh'?'zh-CN':'th';
-  const r=await fetch('https://translate.googleapis.com/translate_a/single?client=gtx&sl='+sl+'&tl='+tl+'&dt=t&q='+encodeURIComponent(text));
-  const j=await r.json(); return j[0].map(x=>x[0]).join('');
+  const j=await fetchJSON('https://translate.googleapis.com/translate_a/single?client=gtx&sl='
+    +L[from].gt+'&tl='+L[to].gt+'&dt=t&q='+encodeURIComponent(text));
+  return j[0].map(x=>x[0]).join('');
 }
 
-function say(text,lang){
-  return new Promise(res=>{
-    if(!speak||!window.speechSynthesis) return res();
-    const u=new SpeechSynthesisUtterance(text); u.lang=L[lang].code; u.rate=.95;
-    const v=speechSynthesis.getVoices().find(v=>v.lang.replace('_','-')===L[lang].code); if(v)u.voice=v;
-    u.onend=res; u.onerror=res; speechSynthesis.speak(u);
-  });
-}
-
+/* ---------- 主流程 ---------- */
+let busy=false;
 async function handle(text,from){
+  busy=true;
   const to=from==='zh'?'th':'zh';
   status('翻译中…');
   let out;
-  try{ out=await translate(text,from,to);}catch(e){ out='(翻译失败,请检查网络)'; }
-  add(text,out,from);
+  try{ out=await translate(text,from,to); }catch(e){ out='(翻译失败,请检查网络)'; add(text,out,from,to,false); busy=false; if(running) listen(side); return; }
+  add(text,out,from,to,true);
+  status('播报'+L[to].name+'…');
   await say(out,to);
-  side=to; mark();                // 自动轮到对方
+  busy=false;
+  side=to; mark();
   if(running) listen(side);
 }
 
-function add(src,out,from){
+function add(src,out,from,to,canSpeak){
   const d=document.createElement('div'); d.className='m '+from;
-  d.innerHTML='<small></small><b></b>'; d.children[0].textContent=src; d.children[1].textContent=out;
+  d.innerHTML='<small></small><b></b><i>点击气泡可重播译文</i>';
+  d.children[0].textContent=src; d.children[1].textContent=out;
+  if(canSpeak){
+    d.onclick=()=>{ unlockAudio(); const was=speak; speak=true; say(out,to).finally(()=>{speak=was;}); };
+  }
   $('log').appendChild(d); $('log').scrollTop=1e9;
 }
 
+/* ---------- 按钮 ---------- */
+function start(lang){
+  unlockAudio();
+  running=true; busy=false; side=lang;
+  $('go').textContent='■ 停止';
+  listen(lang);
+}
 $('go').onclick=()=>{
-  if(running){running=false;try{rec.abort()}catch(e){};speechSynthesis.cancel();mark();status('已停止');$('go').textContent='▶ 开始对话(自动轮流)';return;}
-  running=true; $('go').textContent='■ 停止'; speechSynthesis.getVoices(); listen(side);
+  if(running){
+    running=false; busy=false;
+    try{rec.abort()}catch(e){}
+    speechSynthesis.cancel(); ttsAudio.pause();
+    mark(); status('已停止'); $('go').textContent='▶ 开始对话(自动轮流)';
+    return;
+  }
+  start(side);
 };
-$('bz').onclick=()=>{running=true;side='zh';$('go').textContent='■ 停止';listen('zh')};
-$('bt').onclick=()=>{running=true;side='th';$('go').textContent='■ 停止';listen('th')};
+$('bz').onclick=()=>start('zh');
+$('bt').onclick=()=>start('th');
 $('auto').onclick=e=>{autoDetect=!autoDetect;e.target.textContent='自动判断:'+(autoDetect?'开':'关')};
-$('spk').onclick=e=>{speak=!speak;e.target.textContent='朗读:'+(speak?'开':'关')};
+$('spk').onclick=e=>{unlockAudio();speak=!speak;e.target.textContent='朗读:'+(speak?'开':'关')};
 </script>
 </body>
 </html>
